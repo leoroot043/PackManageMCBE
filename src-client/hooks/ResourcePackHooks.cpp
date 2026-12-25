@@ -1,12 +1,17 @@
 #include "hooks/ResourcePackHooks.h"
 
 #include "ll/api/memory/Hook.h"
+#include "mc/client/game/IClientInstance.h"
+#include "mc/client/game/MinecraftGame.h"
+#include "mc/client/renderer/game/LevelRenderer.h"
+#include "mc/resources/ResourcePackManager.h"
 #include "mod/ModLogger.h"
 
 #include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <iomanip>
 #include <sstream>
 #include <string>
@@ -31,6 +36,41 @@ std::atomic<bool> gAllowInGameGlobalPacks{true};
 std::atomic<bool> gHotReloadOnExit{true};
 std::atomic<bool> gDebugLogging{false};
 std::atomic<bool> gPackSettingsActive{false};
+std::atomic<bool> gPendingInWorldCacheFlush{false};
+
+LL_TYPE_INSTANCE_HOOK(
+    FinishReloadingResourcesHook,
+    ll::memory::HookPriority::Normal,
+    MinecraftGame,
+    &MinecraftGame::_finishReloadingResources,
+    void,
+    ::ResourcePackManager& mgr,
+    bool                   fullVanillaPackOnStack
+) {
+    origin(mgr, fullVanillaPackOnStack);
+
+    if (!gPendingInWorldCacheFlush.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    auto& log = ModLogger::getInstance();
+    try {
+        auto  client        = this->getPrimaryClientInstance();
+        auto* levelRenderer = client->getLevelRenderer();
+        if (!levelRenderer) {
+            return;
+        }
+
+        client->clearGraphicsCache();
+        levelRenderer->rebuildAllRenderChunkGeometry();
+
+        log.info("Flushed graphics cache and rebuilt all render chunk geometry after in-world pack reload.");
+    } catch (std::exception const& e) {
+        log.error(std::string("Post-reload cache flush failed: ") + e.what());
+    } catch (...) {
+        log.error("Post-reload cache flush failed with unknown exception.");
+    }
+}
 
 #ifdef _WIN32
 
@@ -226,6 +266,7 @@ void* detourGeneralSettingsCtor(
         effReload = gHotReloadOnExit.load(std::memory_order_relaxed);
     } else {
         gPackSettingsActive.store(false, std::memory_order_seq_cst);
+        gPendingInWorldCacheFlush.store(false, std::memory_order_release);
     }
 
     if (gDebugLogging.load(std::memory_order_relaxed)) {
@@ -265,6 +306,7 @@ uint32_t detourHandleMenuExit(void* closure) {
         auto* settingsCtrl = *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(closure) + 0x8);
         if (settingsCtrl && *reinterpret_cast<void**>(settingsCtrl + 0x14F8) != nullptr) {
             *(settingsCtrl + 0x108A) = 1;
+            gPendingInWorldCacheFlush.store(true, std::memory_order_release);
             if (gDebugLogging.load(std::memory_order_relaxed)) {
                 ModLogger::getInstance().info("[Hook] _handleMenuExitButton -> triggered native reload.");
             }
@@ -290,6 +332,9 @@ void installHooks(Config const& config) {
         ModLogger::getInstance().info("In-game Global Packs disabled via config.json.");
         return;
     }
+
+    FinishReloadingResourcesHook::hook();
+    ModLogger::getInstance().info("Installed symbol hook MinecraftGame::_finishReloadingResources.");
 
     auto base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
     installRvaHook(
@@ -335,7 +380,9 @@ void uninstallHooks() {
     uninstallRvaHook(gSlotCanComposeFullStack);
     uninstallRvaHook(gSlotIsPreGame);
     uninstallRvaHook(gSlotGeneralSettingsCtor);
+    FinishReloadingResourcesHook::unhook();
     gPackSettingsActive.store(false, std::memory_order_release);
+    gPendingInWorldCacheFlush.store(false, std::memory_order_release);
 #endif
     ModLogger::getInstance().info("Uninstalled hooks.");
 }
