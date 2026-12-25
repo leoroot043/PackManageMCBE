@@ -1,0 +1,8 @@
+{
+    "entry": "${modFile}",
+    "name": "${modName}",
+    "type": "native",
+    "version": "1.0.0",
+    "description": "In-world Global Resources switching via Settings with native Minecraft reload animation (LeviLamina Client 26.60.x).",
+    "platform": "client"
+}
