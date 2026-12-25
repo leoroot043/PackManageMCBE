@@ -3,6 +3,7 @@
 #include "ll/api/memory/Hook.h"
 #include "mc/client/game/IClientInstance.h"
 #include "mc/client/game/MinecraftGame.h"
+#include "mc/client/multiplayer/ClientLevel.h"
 #include "mc/client/renderer/block/BlockGraphics.h"
 #include "mc/client/renderer/game/LevelRenderer.h"
 #include "mc/resources/ResourcePackManager.h"
@@ -51,14 +52,8 @@ void reloadBlockGraphicsSafe(IClientInstance& client, ModLogger& log) {
 
     auto&       clientPackMgr = client.getResourcePackManager();
     auto const& levelData     = level->getLevelData();
-
-    if constexpr (requires(LevelData const& ld) { static_cast<Experiments const&>(ld.mExperiments); }) {
-        BlockGraphics::reloadBlockTextures(clientPackMgr, static_cast<Experiments const&>(levelData.mExperiments));
-    } else if constexpr (requires(LevelData const& ld) { ld.getExperiments(); }) {
-        BlockGraphics::reloadBlockTextures(clientPackMgr, levelData.getExperiments());
-    } else {
-        log.warn("Skipped BlockGraphics::reloadBlockTextures (no Experiments accessor found).");
-    }
+    auto const& experiments   = static_cast<Experiments const&>(levelData.mExperiments.get());
+    BlockGraphics::reloadBlockTextures(clientPackMgr, experiments);
 }
 
 LL_TYPE_INSTANCE_HOOK(
