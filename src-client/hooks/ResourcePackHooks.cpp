@@ -3,13 +3,8 @@
 #include "ll/api/memory/Hook.h"
 #include "mc/client/game/IClientInstance.h"
 #include "mc/client/game/MinecraftGame.h"
-#include "mc/client/multiplayer/ClientLevel.h"
-#include "mc/client/renderer/block/BlockGraphics.h"
 #include "mc/client/renderer/game/LevelRenderer.h"
 #include "mc/resources/ResourcePackManager.h"
-#include "mc/world/level/Level.h"
-#include "mc/world/level/storage/Experiments.h"
-#include "mc/world/level/storage/LevelData.h"
 #include "mod/ModLogger.h"
 
 #include <array>
@@ -43,19 +38,6 @@ std::atomic<bool> gDebugLogging{false};
 std::atomic<bool> gPackSettingsActive{false};
 std::atomic<bool> gPendingInWorldCacheFlush{false};
 
-void reloadBlockGraphicsSafe(IClientInstance& client, ModLogger& log) {
-    auto* level = client.getLevel();
-    if (!level) {
-        log.warn("Skipped BlockGraphics::reloadBlockTextures (Level is null).");
-        return;
-    }
-
-    auto&       clientPackMgr = client.getResourcePackManager();
-    auto const& levelData     = level->getLevelData();
-    auto const& experiments   = static_cast<Experiments const&>(levelData.mExperiments.get());
-    BlockGraphics::reloadBlockTextures(clientPackMgr, experiments);
-}
-
 LL_TYPE_INSTANCE_HOOK(
     FinishReloadingResourcesHook,
     ll::memory::HookPriority::Normal,
@@ -65,40 +47,40 @@ LL_TYPE_INSTANCE_HOOK(
     ::ResourcePackManager& mgr,
     bool                   fullVanillaPackOnStack
 ) {
-    origin(mgr, fullVanillaPackOnStack);
+    bool  shouldSync = gPendingInWorldCacheFlush.exchange(false, std::memory_order_acq_rel);
+    auto& log        = ModLogger::getInstance();
 
-    if (!gPendingInWorldCacheFlush.exchange(false, std::memory_order_acq_rel)) {
-        return;
+    // 1. Flush stale item/UI caches BEFORE native reload finalizes the new terrain atlas
+    if (shouldSync) {
+        try {
+            auto client = this->getPrimaryClientInstance();
+            if (client->getLevelRenderer() != nullptr) {
+                client->clearGraphicsCache();
+            }
+        } catch (std::exception const& e) {
+            log.error(std::string("Pre-finish clearGraphicsCache failed: ") + e.what());
+        } catch (...) {
+            log.error("Pre-finish clearGraphicsCache failed with unknown exception.");
+        }
     }
 
-    auto& log = ModLogger::getInstance();
-    try {
-        auto  client        = this->getPrimaryClientInstance();
-        auto* levelRenderer = client->getLevelRenderer();
-        if (!levelRenderer) {
-            return;
+    // 2. Let Minecraft finalize the new terrain atlas, BlockGraphics, and materials natively
+    origin(mgr, fullVanillaPackOnStack);
+
+    // 3. Rebuild all loaded chunk meshes against the untouched, freshly built terrain atlas
+    if (shouldSync) {
+        try {
+            auto  client        = this->getPrimaryClientInstance();
+            auto* levelRenderer = client->getLevelRenderer();
+            if (levelRenderer) {
+                levelRenderer->rebuildAllRenderChunkGeometry();
+                log.info("Post-reload chunk geometry rebuild completed.");
+            }
+        } catch (std::exception const& e) {
+            log.error(std::string("Post-reload chunk rebuild failed: ") + e.what());
+        } catch (...) {
+            log.error("Post-reload chunk rebuild failed with unknown exception.");
         }
-
-        // 1. Flush item/UI graphics caches
-        client->clearGraphicsCache();
-
-        // 2. Re-sync BlockGraphics UV mappings against the client's active pack stack
-        reloadBlockGraphicsSafe(*client, log);
-
-        // 3. Refresh terrain/water materials
-        this->cleanReloadMaterials();
-
-        // 4. Rebuild all loaded chunk meshes using the updated block UVs and materials
-        levelRenderer->rebuildAllRenderChunkGeometry();
-
-        log.info(
-            "Post-reload sync completed (clearGraphicsCache + reloadBlockTextures + cleanReloadMaterials + "
-            "rebuildAllRenderChunkGeometry)."
-        );
-    } catch (std::exception const& e) {
-        log.error(std::string("Post-reload cache flush failed: ") + e.what());
-    } catch (...) {
-        log.error("Post-reload cache flush failed with unknown exception.");
     }
 }
 
