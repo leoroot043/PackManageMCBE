@@ -30,6 +30,19 @@ jobs:
           xmake repo -u
           xmake f -y -vD -p windows -a x64 -m release --target_type=client
 
+      - name: Inspect renderer reload headers
+        shell: pwsh
+        run: |
+          $pkg = (Get-ChildItem "$env:LOCALAPPDATA\.xmake\packages\l\levilamina" -Recurse -Filter "MinecraftGame.h" | Select-Object -First 1).Directory.Parent.Parent.FullName
+          foreach ($name in @("LevelRenderer.h", "ClientInstance.h", "ItemInHandRenderer.h", "ItemRenderer.h", "BlockGraphics.h")) {
+            $f = Get-ChildItem $pkg -Recurse -Filter $name | Select-Object -First 1
+            Write-Host "=== $name ==="
+            if ($f) {
+              Select-String -Path $f.FullName -Pattern "reload|rebuild|reset|clear|forceGraphics|ViewRadius|Resource|Pack|Atlas|Dirty|AppResumed|getLevelRenderer|getItemRenderer|getItemInHandRenderer" | ForEach-Object { "$($_.LineNumber): $($_.Line.Trim())" }
+            } else { Write-Host "(not found)" }
+          }
+
+      
       - name: Build
         run: xmake -v
 
