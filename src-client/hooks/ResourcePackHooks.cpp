@@ -3,8 +3,12 @@
 #include "ll/api/memory/Hook.h"
 #include "mc/client/game/IClientInstance.h"
 #include "mc/client/game/MinecraftGame.h"
+#include "mc/client/renderer/block/BlockGraphics.h"
 #include "mc/client/renderer/game/LevelRenderer.h"
 #include "mc/resources/ResourcePackManager.h"
+#include "mc/world/level/Level.h"
+#include "mc/world/level/storage/Experiments.h"
+#include "mc/world/level/storage/LevelData.h"
 #include "mod/ModLogger.h"
 
 #include <array>
@@ -38,6 +42,25 @@ std::atomic<bool> gDebugLogging{false};
 std::atomic<bool> gPackSettingsActive{false};
 std::atomic<bool> gPendingInWorldCacheFlush{false};
 
+void reloadBlockGraphicsSafe(IClientInstance& client, ModLogger& log) {
+    auto* level = client.getLevel();
+    if (!level) {
+        log.warn("Skipped BlockGraphics::reloadBlockTextures (Level is null).");
+        return;
+    }
+
+    auto&       clientPackMgr = client.getResourcePackManager();
+    auto const& levelData     = level->getLevelData();
+
+    if constexpr (requires(LevelData const& ld) { static_cast<Experiments const&>(ld.mExperiments); }) {
+        BlockGraphics::reloadBlockTextures(clientPackMgr, static_cast<Experiments const&>(levelData.mExperiments));
+    } else if constexpr (requires(LevelData const& ld) { ld.getExperiments(); }) {
+        BlockGraphics::reloadBlockTextures(clientPackMgr, levelData.getExperiments());
+    } else {
+        log.warn("Skipped BlockGraphics::reloadBlockTextures (no Experiments accessor found).");
+    }
+}
+
 LL_TYPE_INSTANCE_HOOK(
     FinishReloadingResourcesHook,
     ll::memory::HookPriority::Normal,
@@ -61,10 +84,22 @@ LL_TYPE_INSTANCE_HOOK(
             return;
         }
 
+        // 1. Flush item/UI graphics caches
         client->clearGraphicsCache();
+
+        // 2. Re-sync BlockGraphics UV mappings against the client's active pack stack
+        reloadBlockGraphicsSafe(*client, log);
+
+        // 3. Refresh terrain/water materials
+        this->cleanReloadMaterials();
+
+        // 4. Rebuild all loaded chunk meshes using the updated block UVs and materials
         levelRenderer->rebuildAllRenderChunkGeometry();
 
-        log.info("Flushed graphics cache and rebuilt all render chunk geometry after in-world pack reload.");
+        log.info(
+            "Post-reload sync completed (clearGraphicsCache + reloadBlockTextures + cleanReloadMaterials + "
+            "rebuildAllRenderChunkGeometry)."
+        );
     } catch (std::exception const& e) {
         log.error(std::string("Post-reload cache flush failed: ") + e.what());
     } catch (...) {
